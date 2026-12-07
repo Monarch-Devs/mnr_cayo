@@ -2,8 +2,7 @@ name: versioning
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
 
 concurrency:
   group: release-main
@@ -12,188 +11,204 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  MONARCH_TYPE: nrm           # nrm | nui | bke
+  MONARCH_OUT_DIR: ""
+  BUILD_TIMEOUT_MINUTES: "4"
+
 jobs:
   release:
     if: "!contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - name: Checkout full history
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: main
-          token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve previous bump commit
-        id: prev_bump
-        run: |
-          set -euo pipefail
-          sha="$(git log --grep='^chore(bump):' --format='%H' -n 1 || true)"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+      - name: Setup Node
+        if: env.MONARCH_TYPE != 'nrm'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
-      - name: Read current version from fxmanifest.lua
-        id: current_version
-        run: |
-          set -euo pipefail
-          version="$(grep -oP "(?<=^version ')[0-9]+\.[0-9]+\.[0-9]+(?=')" fxmanifest.lua)"
-          if [ -z "${version}" ]; then
-            echo "::error::Could not parse version from fxmanifest.lua"
-            exit 1
-          fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-
-          resource_name="$(grep -oP "(?<=^name ')[^']+(?=')" fxmanifest.lua)"
-          if [ -z "${resource_name}" ]; then
-            echo "::error::Could not parse name from fxmanifest.lua"
-            exit 1
-          fi
-          echo "resource_name=${resource_name}" >> "$GITHUB_OUTPUT"
-
-      - name: Compute release plan
-        id: compute
+      - name: Download monarch-versioning
         env:
-          PREV_BUMP_SHA: ${{ steps.prev_bump.outputs.sha }}
-          CURRENT_VERSION: ${{ steps.current_version.outputs.version }}
+          GH_TOKEN: ${{ secrets.MONARCH_VERSIONING }}
         run: |
-          set -euo pipefail
-          from_ref="${PREV_BUMP_SHA:-$(git rev-list --max-parents=0 HEAD)}"
-          node .github/scripts/versioning.mjs "${from_ref}" "HEAD" "${CURRENT_VERSION}" > release-plan.json
+          gh release download --repo "Monarch-Devs/monarch-versioning" \
+            --pattern monarch-versioning-linux-x64 \
+            --output "$RUNNER_TEMP/monarch-versioning" --clobber
+          chmod +x "$RUNNER_TEMP/monarch-versioning"
 
-          node -e "
-            const fs = require('fs');
-            const plan = JSON.parse(fs.readFileSync('release-plan.json', 'utf8'));
-            const lines = [
-              \`bump=\${plan.bump}\`,
-              \`version=\${plan.version}\`,
-              \`should_tag=\${plan.shouldTag}\`
-            ];
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join('\n') + '\n');
-          "
-          echo "from_ref=${from_ref}" >> "$GITHUB_OUTPUT"
-
-      - name: Update fxmanifest.lua
-        if: steps.compute.outputs.bump != 'none'
+      - name: Release
         env:
-          NEW_VERSION: ${{ steps.compute.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sed -i "s/^version '[0-9]\+\.[0-9]\+\.[0-9]\+'/version '${NEW_VERSION}'/" fxmanifest.lua
-          grep -q "version '${NEW_VERSION}'" fxmanifest.lua || {
-            echo "::error::Failed to update fxmanifest.lua with new version"
+
+          BIN="${RUNNER_TEMP}/monarch-versioning"
+          BRANCH="${GITHUB_REF_NAME:-main}"
+          BOT=(-c user.name='github-actions[bot]' -c user.email='github-actions[bot]@users.noreply.github.com')
+
+          prev_bump="$(git log --grep='^chore(bump):' --format='%H' -n 1 || true)"
+          last_tag="$(git tag --list 'v*' --sort=-v:refname | head -n 1 || true)"
+
+          plan_args=()
+          if [ -z "${prev_bump}" ] && [ -z "${last_tag}" ]; then
+            plan_args=(--initial)
+          else
+            current="$(grep -oP "(?<=^version ')[0-9]+\.[0-9]+\.[0-9]+(?=')" fxmanifest.lua || true)"
+            if [ -z "${current}" ]; then
+              echo "::error::Could not parse version from fxmanifest.lua (expected: version 'X.Y.Z')"
+              exit 1
+            fi
+            from="${prev_bump:-${last_tag:-$(git rev-list --max-parents=0 HEAD)}}"
+            plan_args=(--from "${from}" --current-version "${current}")
+          fi
+          if [ -n "${MONARCH_OUT_DIR:-}" ]; then
+            plan_args+=(--out-dir "${MONARCH_OUT_DIR}")
+          fi
+
+          plan="${RUNNER_TEMP}/plan.json"
+          "${BIN}" "--monarch-${MONARCH_TYPE}" "${plan_args[@]}" > "${plan}" || {
+            echo "::error::monarch-versioning failed (see message above)"
             exit 1
           }
 
-      - name: Update version.json
-        if: steps.compute.outputs.should_tag == 'true'
-        env:
-          NEW_VERSION: ${{ steps.compute.outputs.version }}
-        run: |
-          set -euo pipefail
-          node -e "
-            const fs = require('fs');
-            const path = 'version.json';
-            const data = JSON.parse(fs.readFileSync(path, 'utf8'));
-            data.version = process.env.NEW_VERSION;
-            fs.writeFileSync(path, JSON.stringify(data, null, 4) + '\n');
-          "
+          bump="$(jq -r .bump "${plan}")"
+          version="$(jq -r .version "${plan}")"
+          should_tag="$(jq -r .shouldTag "${plan}")"
+          package_dir="$(jq -r '.packageDir // empty' "${plan}")"
+          output_dir="$(jq -r '.outputDir // empty' "${plan}")"
 
-      - name: Commit version bump
-        if: steps.compute.outputs.bump != 'none'
-        env:
-          NEW_VERSION: ${{ steps.compute.outputs.version }}
-          BUMP_LEVEL: ${{ steps.compute.outputs.bump }}
-        run: |
-          set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email 'github-actions[bot]@users.noreply.github.com'
-          git add fxmanifest.lua
-          if [ -f version.json ]; then
-            git add version.json
-          fi
-          git commit -m "chore(bump): v${NEW_VERSION} (${BUMP_LEVEL}) [skip ci]"
+          summary() { echo "$1" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 
-      - name: Extract changelog
-        if: steps.compute.outputs.should_tag == 'true'
-        run: |
-          set -euo pipefail
-          node -e "
-            const fs = require('fs');
-            const plan = JSON.parse(fs.readFileSync('release-plan.json', 'utf8'));
-            fs.writeFileSync('changelog.txt', plan.changelog + '\n');
-          "
-          cat changelog.txt
-
-      - name: Build release archive
-        if: steps.compute.outputs.should_tag == 'true'
-        env:
-          VERSION: ${{ steps.compute.outputs.version }}
-          RESOURCE_NAME: ${{ steps.current_version.outputs.resource_name }}
-        run: |
-          set -euo pipefail
-
-          staging="$(mktemp -d)"
-          archive_root="${staging}/${RESOURCE_NAME}"
-          mkdir -p "${archive_root}"
-
-          # Archive from the working tree (HEAD includes the just-made bump
-          # commit), then strip anything matched by .releaseignore.
-          git archive --format=tar HEAD | tar -x -C "${archive_root}"
-
-          if [ -f .releaseignore ]; then
-            while IFS= read -r pattern; do
-              [[ -z "${pattern}" || "${pattern}" =~ ^# ]] && continue
-              find "${archive_root}" -path "${archive_root}/${pattern}" -prune -exec rm -rf {} +
-            done < .releaseignore
+          if [ "${bump}" = "none" ]; then
+            summary "No qualifying commits (feat/fix/perf) since the last bump. Nothing to do."
+            exit 0
           fi
 
-          zip_name="${RESOURCE_NAME}-v${VERSION}.zip"
-          (cd "${staging}" && zip -r -X -q "${GITHUB_WORKSPACE}/${zip_name}" "${RESOURCE_NAME}")
+          cr=""
+          grep -q $'\r' fxmanifest.lua && cr=$'\r'
+          if grep -q "^version '" fxmanifest.lua; then
+            sed -i -E "s/^version '[^']*'/version '${version}'/" fxmanifest.lua
+          elif grep -q '^fx_version' fxmanifest.lua; then
+            sed -i "/^fx_version/a version '${version}'${cr}" fxmanifest.lua
+          else
+            sed -i "1i version '${version}'${cr}" fxmanifest.lua
+          fi
+          grep -q "^version '${version}'" fxmanifest.lua || {
+            echo "::error::Failed to update fxmanifest.lua with new version"
+            exit 1
+          }
+          staged=(fxmanifest.lua)
 
-          echo "ZIP_NAME=${zip_name}" >> "$GITHUB_ENV"
-
-      - name: Push version bump
-        if: steps.compute.outputs.bump != 'none'
-        run: |
-          set -euo pipefail
-          git push origin main
-
-      - name: Tag release
-        if: steps.compute.outputs.should_tag == 'true'
-        env:
-          VERSION: ${{ steps.compute.outputs.version }}
-        run: |
-          set -euo pipefail
-          git tag -a "v${VERSION}" -m "v${VERSION}"
-          git push origin "v${VERSION}"
-
-      - name: Create GitHub Release
-        if: steps.compute.outputs.should_tag == 'true'
-        id: create_release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.compute.outputs.version }}
-        run: |
-          set -euo pipefail
-          gh release create "v${VERSION}" \
-            "${ZIP_NAME}" \
-            --title "v${VERSION}" \
-            --notes-file changelog.txt
-
-      - name: Summary
-        if: always()
-        run: |
-          {
-            echo "### release"
-            echo ""
-            if [ "${{ steps.compute.outputs.bump }}" = "none" ]; then
-              echo "No qualifying commits (feat/fix/perf) found since last bump. Nothing to do."
+          if [ -n "${package_dir}" ]; then
+            pkg="$(jq -r '.versionFiles[1]' "${plan}")"
+            if grep -qE '^[[:space:]]*"version"[[:space:]]*:' "${pkg}"; then
+              sed -i -E '0,/^([[:space:]]*"version"[[:space:]]*:[[:space:]]*)"[^"]*"/s//\1"'"${version}"'"/' "${pkg}"
             else
-              echo "Bump: **${{ steps.compute.outputs.bump }}**"
-              echo "New version: **${{ steps.compute.outputs.version }}**"
-              if [ "${{ steps.compute.outputs.should_tag }}" = "true" ]; then
-                echo "Release **v${{ steps.compute.outputs.version }}** created and tag pushed."
-              else
-                echo "No tag/release created (patch-only fix/perf, no feat or breaking change) — fxmanifest.lua updated only."
-              fi
+              (cd "${package_dir}" && npm pkg set "version=${version}")
             fi
-          } >> "$GITHUB_STEP_SUMMARY"
+            grep -qE "\"version\"[[:space:]]*:[[:space:]]*\"${version}\"" "${pkg}" || {
+              echo "::error::Failed to update ${pkg} with new version"
+              exit 1
+            }
+            staged+=("${pkg}")
+          fi
+
+          if [ "${should_tag}" = "true" ]; then
+            if [ -f version.json ]; then
+              jq --indent 4 --arg v "${version}" '.version = $v' version.json > "${RUNNER_TEMP}/version.json"
+              mv "${RUNNER_TEMP}/version.json" version.json
+            else
+              printf '{\n    "version": "%s"\n}\n' "${version}" > version.json
+            fi
+            staged+=(version.json)
+          fi
+
+          git add -- "${staged[@]}"
+          git "${BOT[@]}" commit --allow-empty -q -m "chore(bump): v${version} (${bump}) [skip ci]"
+
+          if [ "${should_tag}" != "true" ]; then
+            [ "${DRY_RUN:-false}" = "true" ] || git push origin "HEAD:refs/heads/${BRANCH}"
+            summary "Bump: **${bump}** -> **${version}**. No tag/release (patch-only fix/perf)."
+            exit 0
+          fi
+
+          if [ -n "${package_dir}" ]; then
+            limit="${BUILD_TIMEOUT_MINUTES:-6}m"
+            limited() { timeout -k 5 "${limit}" "$@"; }
+
+            echo "::group::install + build (${package_dir}/package.json, limit ${limit})"
+            (
+              cd "${package_dir}"
+              if [ -f pnpm-lock.yaml ]; then
+                limited corepack pnpm install --frozen-lockfile
+                limited corepack pnpm run build
+              elif [ -f yarn.lock ]; then
+                if [ -f .yarnrc.yml ]; then limited corepack yarn install --immutable; else limited corepack yarn install --frozen-lockfile; fi
+                limited corepack yarn run build
+              elif [ -f package-lock.json ]; then
+                limited npm ci --no-audit --no-fund
+                limited npm run build
+              else
+                limited npm install --no-audit --no-fund
+                limited npm run build
+              fi
+            ) || {
+              echo "::error::Build failed or exceeded ${limit}"
+              exit 1
+            }
+            echo "::endgroup::"
+
+            if [ ! -d "${output_dir}" ]; then
+              echo "::error::Build finished but output folder '${output_dir}' does not exist (use MONARCH_OUT_DIR)"
+              exit 1
+            fi
+          fi
+
+          resource="$(grep -oP "(?<=^name ')[^']+(?=')" fxmanifest.lua || true)"
+          resource="${resource:-${GITHUB_REPOSITORY#*/}}"
+          stage="$(mktemp -d)"
+          root="${stage}/${resource}"
+          mkdir -p "${root}"
+
+          git archive --format=tar HEAD | tar -x -C "${root}"
+          if [ -n "${output_dir}" ]; then
+            mkdir -p "${root}/${output_dir}"
+            cp -a "${output_dir}/." "${root}/${output_dir}/"
+          fi
+
+          (
+            cd "${root}"
+            git init -q .
+            excludes=(--exclude=/.releaseignore)
+            [ -f .releaseignore ] && excludes+=(--exclude-from=.releaseignore)
+            git -c core.quotePath=false ls-files --others "${excludes[@]}"
+          ) | sed "s|^|${resource}/|" > "${stage}/files.txt"
+
+          if [ ! -s "${stage}/files.txt" ]; then
+            echo "::error::Nothing left to package after applying .releaseignore"
+            exit 1
+          fi
+
+          zip_path="${stage}/${resource}.zip"
+          (cd "${stage}" && zip -q -X "${zip_path}" -@ < files.txt)
+          jq -r .changelog "${plan}" > "${stage}/changelog.txt"
+          cat "${stage}/changelog.txt"
+          echo "Archive: $(basename "${zip_path}") ($(wc -l < "${stage}/files.txt") files)"
+
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            summary "Dry run: would release v${version}. Archive: ${zip_path}"
+            exit 0
+          fi
+
+          tag="v${version}"
+          git "${BOT[@]}" tag -a "${tag}" -m "${tag}"
+          git push --atomic origin "HEAD:refs/heads/${BRANCH}" "refs/tags/${tag}"
+          gh release create "${tag}" "${zip_path}" --title "${tag}" --notes-file "${stage}/changelog.txt"
+
+          summary "Bump: **${bump}** -> **${version}**. Release **${tag}** created."
