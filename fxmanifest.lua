@@ -4,7 +4,7 @@ game 'gta5'
 name 'mnr_cayo'
 description 'Cayo Perico Island Loader'
 author 'IlMelons'
-version '3.0.0'
+version '3.1.0'
 repository 'https://github.com/Monarch-Devs/mnr_cayo'
 checker 'https://raw.githubusercontent.com/Monarch-Devs/mnr_cayo/refs/heads/main/version.json'
 
