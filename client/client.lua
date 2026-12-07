@@ -1,10 +1,5 @@
----@class cayo
-local cayo = {}
-cayo.__index = cayo
-
-cayo.coords = vec3(5046.0, -5106.0, 6.0)
-cayo.radius = 1500.0
-cayo.active = false
+---@class CayoLoader
+local cayo = { active = false, coords = vec3(5046.0, -5106.0, 6.0), radius = 1500.0 }
 
 function cayo:toggleIpls(toggle)
     local toggleIpl = toggle and RequestIpl or RemoveIpl
@@ -13,12 +8,13 @@ function cayo:toggleIpls(toggle)
     end
 end
 
-function cayo:adapt()
+function cayo:adapt(toggle)
     local islandZoneId = GetZoneFromNameId('PrLog')
-    SetAudioFlag('DisableFlightMusic', true)
-    SetAmbientZoneListStatePersistent('AZL_DLC_Hei4_Island_Zones', true, true)
-    SetAmbientZoneListStatePersistent('AZL_DLC_Hei4_Island_Disabled_Zones', false, true)
-    SetZoneEnabled(islandZoneId, false)
+
+    SetAudioFlag('DisableFlightMusic', toggle)
+    SetAmbientZoneListStatePersistent('AZL_DLC_Hei4_Island_Zones', toggle, true)
+    SetAmbientZoneListStatePersistent('AZL_DLC_Hei4_Island_Disabled_Zones', not toggle, true)
+    SetZoneEnabled(islandZoneId, not toggle)
 end
 
 function cayo:toggleState(toggle)
@@ -42,7 +38,7 @@ end
 
 CreateThread(function()
     cayo:toggleIpls(true)
-    cayo:adapt()
+    cayo:adapt(true)
     while true do
         cayo:update()
         Wait(2000)
@@ -53,5 +49,6 @@ AddEventHandler('onResourceStop', function(resourceName)
     if resourceName ~= GetCurrentResourceName() then return end
 
     cayo:toggleIpls(false)
+    cayo:adapt(false)
     cayo:toggleState(false)
 end)

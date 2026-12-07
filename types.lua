@@ -1,0 +1,8 @@
+---@class CayoLoader
+---@field active boolean
+---@field coords vector3
+---@field radius number
+---@field toggleIpls fun(self: self, toggle: boolean)               Loads/unloads all the IPLs of the island
+---@field adapt fun(self: self, toggle: boolean)                    Adapts the island scenario and disables the music audio
+---@field toggleState fun(self: self, toggle: boolean)              Sets path nodes one time and calms the water around the player
+---@field update fun(self: self)                                    Checks the player's distance from the island every 2 seconds and applies `toggleState`
